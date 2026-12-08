@@ -298,6 +298,28 @@ def test_bump_dev_pin_rewrites_pyproject_toml(tmp_path: Path) -> None:
     assert '"rdkit==2026.3.5"' in pyproject_toml.read_text()
 
 
+def test_bump_dev_pin_limits_the_uv_environments_to_the_supported_pythons(tmp_path: Path) -> None:
+    pyproject_toml = tmp_path / "pyproject.toml"
+    pyproject_toml.write_text(
+        "[project]\n"
+        'requires-python = ">=3.10,<3.15"\n'
+        'dependencies = ["rdkit==2026.9.2"]\n'
+        "[tool.uv]\n"
+        "environments = [\"python_full_version >= '3.10'\"]\n"
+    )
+    supported = [Version("3.11"), Version("3.12"), Version("3.15")]
+    with (
+        patch.object(update_rdkit_matrix, "PYPROJECT_TOML", pyproject_toml),
+        patch.object(update_rdkit_matrix, "get_supported_pythons", return_value=supported),
+    ):
+        changed = update_rdkit_matrix.bump_dev_pin(Version("2026.9.3"))
+
+    assert changed is True
+    text = pyproject_toml.read_text()
+    assert '"rdkit==2026.9.3"' in text
+    assert "environments = [\"python_full_version >= '3.11'\"]" in text
+
+
 def test_bump_dev_pin_returns_false_when_already_at_that_version(tmp_path: Path) -> None:
     pyproject_toml = tmp_path / "pyproject.toml"
     pyproject_toml.write_text('dependencies = ["rdkit==2026.3.5"]\n')

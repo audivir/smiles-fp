@@ -57,6 +57,7 @@ jobs:
       - name: Pin rdkit to the matrix version before uv sync
         run: |
           sed -i.bak -E 's/rdkit==[0-9.]+/rdkit==${{ matrix.triple.rdkit_version }}/' pyproject.toml
+          sed -i.bak -E "s/^environments = .*/environments = [\"python_full_version == '${{ matrix.triple.python-version }}.*'\"]/" pyproject.toml
           rm -f pyproject.toml.bak
       - run: uv sync --group dev
       - run: uv run coverage run -m pytest --benchmark-skip
