@@ -197,6 +197,19 @@ def latest_overall() -> Version:
     return max(fetch_latest_patches())
 
 
+def limit_uv_environments(content: str, version: Version) -> str:
+    """Limits the uv resolution to the Pythons that `version` has wheels for."""
+    if not UV_ENVIRONMENTS_PATTERN.search(content):
+        return content
+    requires_python = get_requires_python()
+    supported = [py for py in get_supported_pythons(version) if requires_python.contains(py)]
+    if not supported:  # pragma: no cover
+        raise ValueError(f"RDKit {version} has no wheel for a Python allowed by requires-python")
+    return UV_ENVIRONMENTS_PATTERN.sub(
+        UV_ENVIRONMENTS_TEMPLATE.format(python=min(supported)), content
+    )
+
+
 def bump_dev_pin(version: Version) -> bool:
     """Rewrites the canonical dev/CI RDKit pin in pyproject.toml to `version`.
 
@@ -209,17 +222,7 @@ def bump_dev_pin(version: Version) -> bool:
     )
     if count == 0:
         raise ValueError(f"Could not find the rdkit== pin in {PYPROJECT_TOML}")
-    if UV_ENVIRONMENTS_PATTERN.search(new_content):
-        # uv resolves every Python allowed by requires-python, so it fails on one RDKit dropped
-        requires_python = get_requires_python()
-        supported = [py for py in get_supported_pythons(version) if requires_python.contains(py)]
-        if not supported:  # pragma: no cover
-            raise ValueError(
-                f"RDKit {version} has no wheel for a Python allowed by requires-python"
-            )
-        new_content = UV_ENVIRONMENTS_PATTERN.sub(
-            UV_ENVIRONMENTS_TEMPLATE.format(python=min(supported)), new_content
-        )
+    new_content = limit_uv_environments(new_content, version)
     if new_content == original_content:
         return False
     PYPROJECT_TOML.write_text(new_content)
