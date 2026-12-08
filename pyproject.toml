@@ -49,6 +49,11 @@ dev = [
 requires = ["doctyper", "maturin>=1.0,<2.0", "packaging"]
 build-backend = "maturin"
 
+[tool.uv]
+# The Python versions the pinned RDKit has wheels for, so uv does not resolve the older ones;
+# update_rdkit_matrix.py bump-pin keeps it in sync and ci.yml narrows it to the matrix Python.
+environments = ["python_full_version >= '3.11'"]
+
 [tool.coverage.run]
 source = ["tests", "smiles_fp", "smiles-fp-pypi"]
 command_line = "-m pytest"

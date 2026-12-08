@@ -20,6 +20,8 @@ MIN_MAJOR = 2024
 
 DEV_PIN_PATTERN = re.compile(r'"rdkit==[\d.]+"')
 DEV_PIN_TEMPLATE = '"rdkit=={version}"'
+UV_ENVIRONMENTS_PATTERN = re.compile(r"^environments = \[.*\]$", re.MULTILINE)
+UV_ENVIRONMENTS_TEMPLATE = "environments = [\"python_full_version >= '{python}'\"]"
 
 CROSS_PLATFORM_OS = ["macos-latest", "ubuntu-24.04-arm"]
 ALL_OS = ["ubuntu-latest", "ubuntu-24.04-arm", "macos-latest"]
@@ -207,6 +209,17 @@ def bump_dev_pin(version: Version) -> bool:
     )
     if count == 0:
         raise ValueError(f"Could not find the rdkit== pin in {PYPROJECT_TOML}")
+    if UV_ENVIRONMENTS_PATTERN.search(new_content):
+        # uv resolves every Python allowed by requires-python, so it fails on one RDKit dropped
+        requires_python = get_requires_python()
+        supported = [py for py in get_supported_pythons(version) if requires_python.contains(py)]
+        if not supported:  # pragma: no cover
+            raise ValueError(
+                f"RDKit {version} has no wheel for a Python allowed by requires-python"
+            )
+        new_content = UV_ENVIRONMENTS_PATTERN.sub(
+            UV_ENVIRONMENTS_TEMPLATE.format(python=min(supported)), new_content
+        )
     if new_content == original_content:
         return False
     PYPROJECT_TOML.write_text(new_content)
