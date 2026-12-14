@@ -14,41 +14,21 @@ import struct
 import sys
 import types
 from collections.abc import Collection, Iterable, Iterator, Sequence
+from functools import cache
 from multiprocessing import cpu_count
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, TypeAlias, TypeVar, get_args
+from typing import TYPE_CHECKING, Any, Literal, TypeAlias, TypeVar, get_args, overload
 
-import numpy as np
-from rdkit import Chem, DataStructs
-from rdkit.Chem import rdFingerprintGenerator as rdFPGen
-from rdkit.Chem.MolStandardize import rdMolStandardize
-from rdkit.Chem.SaltRemover import SaltRemover
-from rdkit.Chem.Scaffolds import MurckoScaffold
-from rdkit.DataStructs.cDataStructs import ExplicitBitVect
-from tqdm.auto import tqdm
 from typing_extensions import deprecated
 
 if TYPE_CHECKING:
+    import numpy as np
     from _typeshed import StrPath
     from numpy.typing import NDArray
-
-T = TypeVar("T")
-
-FpOutput: TypeAlias = Literal["bitvect", "unpacked", "packed"]
-Agg: TypeAlias = Literal["mean", "max", "min", "full"]
-TautomerStatus: TypeAlias = Literal[
-    "completed", "max_tautomers_reached", "max_transforms_reached", "canceled"
-]
-
-OUTPUTS: tuple[FpOutput, ...] = get_args(FpOutput)
-STATUS: tuple[TautomerStatus, ...] = get_args(TautomerStatus)
-HEADER_SIZE = 8
-ARRAY_NDIM = 2
-MAX_FILE_COUNT = 2**32
-# upper bound of the elements of a temporary array, which bounds the memory of a similarity chunk.
-CHUNK_ELEMENTS = 4_000_000
-# RDKit has no progress hook, so a verbose fingerprint run advances once per chunk of molecules.
-MIN_FP_STEP = 1000
+    from rdkit import Chem
+    from rdkit.Chem.MolStandardize import rdMolStandardize
+    from rdkit.Chem.SaltRemover import SaltRemover
+    from rdkit.DataStructs.cDataStructs import ExplicitBitVect
 
 __all__ = [
     "bulk_tanimoto_mmap",
@@ -77,23 +57,61 @@ __all__ = [
     "windowed_bulk_tanimoto",
 ]
 
+HEADER_SIZE = 8
+ARRAY_NDIM = 2
+MAX_FILE_COUNT = 2**32
+# upper bound of the elements of a temporary array, which bounds the memory of a similarity chunk.
+CHUNK_ELEMENTS = 4_000_000
+# RDKit has no progress hook, so a verbose fingerprint run advances once per chunk of molecules.
+MIN_FP_STEP = 1000
+ARRAY_TYPE_ERROR = "Fingerprint arrays must be 2D with dtype uint8 (bits) or uint64 (packed blocks)"
 
-def _bar(
+T = TypeVar("T")
+
+FpOutput: TypeAlias = Literal["bitvect", "unpacked", "packed"]
+Agg: TypeAlias = Literal["mean", "max", "min", "full"]
+TautomerStatus: TypeAlias = Literal[
+    "completed", "max_tautomers_reached", "max_transforms_reached", "canceled"
+]
+# the inputs of a batch: SMILES (None for invalid ones) or molecules.
+Inputs: TypeAlias = "list[str | None] | list[Chem.Mol]"
+
+
+class Fps:
+    """Stores packed fingerprint blocks, one row per fingerprint."""
+
+    def __init__(self, blocks: NDArray[np.uint64], n_bits: int | None) -> None:
+        """Initializes the fingerprints from their blocks and bit count."""
+        self.blocks = blocks
+        self.n_bits = n_bits
+        """Bits per fingerprint, or None if the blocks do not tell."""
+
+    @property
+    def n_fps(self) -> int:
+        """Number of fingerprints."""
+        return int(self.blocks.shape[0])
+
+
+def progress_bar(
     items: Iterable[T], total: int, desc: str, verbose: bool, unit: str = "mol"
 ) -> Iterator[T]:
     """Iterates over `items`, with a progress bar if `verbose`."""
+    from tqdm.auto import tqdm
+
     if not verbose or total == 0:
         yield from items
         return
     yield from tqdm(items, total=total, desc=desc, unit=unit)
 
 
-def _check_output(output: str) -> None:
-    if output not in OUTPUTS:
-        raise ValueError(f"output must be one of {', '.join(OUTPUTS)}, not {output!r}")
+def check_output(output: str) -> None:
+    """Raises a ValueError if `output` is not a fingerprint format."""
+    outputs = get_args(FpOutput)
+    if output not in outputs:
+        raise ValueError(f"output must be one of {', '.join(outputs)}, not {output!r}")
 
 
-def _want_mol(output: str) -> bool:
+def is_mol_output(output: str) -> bool:
     """Reads the `output` argument, which is True for molecules."""
     if output not in {"smiles", "mol"}:
         raise ValueError(f"Unknown output '{output}', expected 'smiles' or 'mol'")
@@ -115,6 +133,8 @@ def mol_from_smi(smi: str) -> Chem.Mol:
     Raises:
         ValueError: If an invalid SMILES is provided
     """
+    from rdkit import Chem
+
     mol: Chem.Mol | None = Chem.MolFromSmiles(smi)
     if mol:
         return mol
@@ -125,7 +145,7 @@ def mols_from_smiles(
     smiles: Sequence[str],
     sanitize: bool = True,
     *,
-    n_threads: int = -1,  # noqa: ARG001
+    n_threads: int = -1,
     verbose: bool = False,
 ) -> list[Chem.Mol | None]:
     """Parses SMILES to RDKit molecules.
@@ -142,10 +162,14 @@ def mols_from_smiles(
     Raises:
         TypeError: If `smiles` is a string or an item is not a string.
     """
+    from rdkit import Chem
+
+    del n_threads
+
     if isinstance(smiles, str) or not all(isinstance(s, str) for s in smiles):
         raise TypeError("smiles must be a sequence of strings")
     parsed = (Chem.MolFromSmiles(s, sanitize=sanitize) for s in smiles)
-    return list(_bar(parsed, len(smiles), "Parsing SMILES", verbose))
+    return list(progress_bar(parsed, len(smiles), "Parsing SMILES", verbose))
 
 
 def get_mols(
@@ -176,22 +200,7 @@ def get_mols(
     return mols  # type: ignore[return-value]
 
 
-def _roots(arg: int | Sequence[int | None] | None, n: int) -> list[int]:
-    """Reads `rooted_at_atom`, which is -1 where no root is set."""
-    if arg is None:
-        return [-1] * n
-    if isinstance(arg, int):
-        return [arg] * n
-    if not isinstance(arg, Sequence):
-        raise TypeError("rooted_at_atom must be an int, None or a sequence of int | None")
-    if not all(r is None or isinstance(r, int) for r in arg):
-        raise TypeError("rooted_at_atom must be an int, None or a sequence of int | None")
-    if len(arg) != n:
-        raise ValueError(f"rooted_at_atom has {len(arg)} items for {n} molecules")
-    return [-1 if r is None else r for r in arg]
-
-
-def mols_to_smiles(
+def mols_to_smiles(  # noqa: PLR0913, PLR0917
     mols: Sequence[Chem.Mol],
     isomeric_smiles: bool = True,
     kekule_smiles: bool = False,
@@ -201,7 +210,7 @@ def mols_to_smiles(
     all_hs_explicit: bool = False,
     *,
     ignore_atom_map_numbers: bool = False,
-    n_threads: int = -1,  # noqa: ARG001
+    n_threads: int = -1,
     verbose: bool = False,
 ) -> list[str]:
     """Writes SMILES for RDKit molecules.
@@ -220,20 +229,41 @@ def mols_to_smiles(
         verbose: Whether to show a progress bar with ETA while processing.
 
     Returns:
-        A list with each molecule's SMILES.
+        A list with the SMILES of each molecule.
 
     Raises:
         TypeError: If an item is not a molecule.
         ValueError: If a `rooted_at_atom` sequence does not have one item per molecule.
         RuntimeError: If RDKit cannot write a molecule (e.g. `rooted_at_atom` out of range).
     """
+    from rdkit import Chem
+
+    del n_threads
+
     mols = list(mols)
     if not all(isinstance(m, Chem.Mol) for m in mols):
         raise TypeError("mols must be a sequence of molecules")
-    roots = _roots(rooted_at_atom, len(mols))
+
+    def get_roots() -> list[int]:
+        """Reads `rooted_at_atom`, which is -1 where no root is set."""
+        if rooted_at_atom is None:
+            return [-1] * len(mols)
+        if isinstance(rooted_at_atom, int):
+            return [rooted_at_atom] * len(mols)
+        if not isinstance(rooted_at_atom, Sequence):
+            raise TypeError("rooted_at_atom must be an int, None or a sequence of int | None")
+        if not all(r is None or isinstance(r, int) for r in rooted_at_atom):
+            raise TypeError("rooted_at_atom must be an int, None or a sequence of int | None")
+        if len(rooted_at_atom) != len(mols):
+            raise ValueError(
+                f"rooted_at_atom has {len(rooted_at_atom)} items for {len(mols)} molecules"
+            )
+        return [-1 if r is None else r for r in rooted_at_atom]
+
+    roots = get_roots()
     smiles: list[str] = []
     for i, (mol, root) in enumerate(
-        _bar(zip(mols, roots, strict=True), len(mols), "Writing SMILES", verbose)
+        progress_bar(zip(mols, roots, strict=True), len(mols), "Writing SMILES", verbose)
     ):
         try:
             smiles.append(
@@ -255,23 +285,23 @@ def mols_to_smiles(
 
 # cleaning, scaffolds and tautomers
 
-# the inputs of a batch: SMILES (None for invalid ones) or molecules.
-Inputs: TypeAlias = "list[str | None] | list[Chem.Mol]"
 
-
-def _is_smiles_input(inputs: Sequence[Any]) -> bool | None:
+def is_smiles_input(inputs: Sequence[Any]) -> bool | None:
     """Tells whether the first item makes the batch SMILES; None for an empty batch."""
     if len(inputs) == 0:
         return None
     return inputs[0] is None or isinstance(inputs[0], str)
 
 
-def _read_inputs(inputs: Sequence[Any]) -> tuple[bool, Inputs] | None:
+def read_inputs(inputs: Sequence[Any], *, copy: bool = True) -> tuple[bool, Inputs] | None:
     """Reads SMILES, where None and empty strings are invalid later, or molecules.
 
-    Returns None for no items. Molecules are copied, so the inputs stay unchanged.
+    Returns None for no items. Molecules are copied, so the inputs stay unchanged, unless `copy`
+    is False.
     """
-    is_smiles = _is_smiles_input(inputs)
+    from rdkit import Chem
+
+    is_smiles = is_smiles_input(inputs)
     if is_smiles is None:
         return None
     if is_smiles:
@@ -280,38 +310,38 @@ def _read_inputs(inputs: Sequence[Any]) -> tuple[bool, Inputs] | None:
         return True, list(inputs)
     if not all(isinstance(m, Chem.Mol) for m in inputs):
         raise TypeError("inputs must be all SMILES or all molecules")
-    return False, [Chem.Mol(m) for m in inputs]
+    return False, [Chem.Mol(m) for m in inputs] if copy else list(inputs)
 
 
-def _parse(smiles: str | None) -> Chem.Mol | None:
+def parse_smiles(smiles: str | None) -> Chem.Mol | None:
     """Parses SMILES, where None, the empty string and an empty molecule are invalid."""
+    from rdkit import Chem
+
     if not smiles:
         return None
     mol: Chem.Mol | None = Chem.MolFromSmiles(smiles)
     return mol if mol is not None and mol.GetNumAtoms() > 0 else None
 
 
-def _reparses(smiles: str) -> bool:
-    return _parse(smiles) is not None
-
-
-def _finish(mol: Chem.Mol | None, want_mol: bool, verify: bool) -> str | Chem.Mol | None:
+def finish_mol(mol: Chem.Mol | None, want_mol: bool, verify: bool) -> str | Chem.Mol | None:
     """Returns a new molecule as SMILES, or keeps it as molecule.
 
     With `verify`, a result whose SMILES do not parse to a molecule with atoms is invalid.
     """
+    from rdkit import Chem
+
     if mol is None:
         return None
     try:
         smiles = Chem.MolToSmiles(mol)
     except Exception:  # noqa: BLE001
         return None
-    if verify and not _reparses(smiles):
+    if verify and parse_smiles(smiles) is None:
         return None
     return mol if want_mol else smiles
 
 
-def _apply(
+def apply_op(  # noqa: PLR0913
     inputs: Sequence[Any],
     output: str,
     desc: str,
@@ -321,37 +351,38 @@ def _apply(
     verify: bool,
 ) -> list[Any]:
     """Applies `op`, which returns a molecule or None, to every input."""
-    want_mol = _want_mol(output)
-    read = _read_inputs(inputs)
+    want_mol = is_mol_output(output)
+    read = read_inputs(inputs)
     if read is None:
         return []
     is_smiles, items = read
     results: list[Any] = []
-    for item in _bar(items, len(items), desc, verbose):
-        mol = _parse(item) if is_smiles else item
+    for item in progress_bar(items, len(items), desc, verbose):
+        mol = parse_smiles(item) if is_smiles else item
         if mol is None:
             results.append(None)
             continue
         try:
-            results.append(_finish(op(mol), want_mol, verify))
+            results.append(finish_mol(op(mol), want_mol, verify))
         except Exception:  # noqa: BLE001
             results.append(None)
     return results
 
 
-_SALTS: SaltRemover | None = None
+@cache
+def get_salt_remover() -> SaltRemover:
+    """Creates the `SaltRemover` with the default salts, once."""
+    from rdkit.Chem.SaltRemover import SaltRemover
+
+    return SaltRemover()  # type: ignore[no-untyped-call]
 
 
-def _salt_remover() -> SaltRemover:
-    global _SALTS  # noqa: PLW0603
-    if _SALTS is None:
-        _SALTS = SaltRemover()  # type: ignore[no-untyped-call]
-    return _SALTS
+def strip_mol(mol: Chem.Mol, dont_remove_everything: bool) -> Chem.Mol | None:
+    """Strips salts from a copy of `mol`, which is None if sanitizing it fails."""
+    from rdkit import Chem
 
-
-def _strip(mol: Chem.Mol, dont_remove_everything: bool) -> Chem.Mol | None:
     try:
-        stripped: Chem.Mol = _salt_remover().StripMol(  # type: ignore[no-untyped-call]
+        stripped: Chem.Mol = get_salt_remover().StripMol(  # type: ignore[no-untyped-call]
             Chem.Mol(mol), dontRemoveEverything=dont_remove_everything
         )
     except ValueError:
@@ -363,7 +394,7 @@ def _strip_salts(
     mols: Sequence[Chem.Mol],
     dont_remove_everything: bool = False,
     *,
-    n_threads: int = -1,  # noqa: ARG001
+    n_threads: int = -1,
     verbose: bool = False,
 ) -> list[Chem.Mol | None]:
     """Removes the default salts from copies of molecules like `SaltRemover().StripMol`.
@@ -380,71 +411,20 @@ def _strip_salts(
     Raises:
         TypeError: If an item is not a molecule.
     """
+    from rdkit import Chem
+
+    del n_threads
+
     mols = list(mols)
     if not all(isinstance(m, Chem.Mol) for m in mols):
         raise TypeError("mols must be a sequence of molecules")
     return [
-        _strip(m, dont_remove_everything) for m in _bar(mols, len(mols), "Stripping salts", verbose)
+        strip_mol(m, dont_remove_everything)
+        for m in progress_bar(mols, len(mols), "Stripping salts", verbose)
     ]
 
 
-def _clean_mol(  # noqa: C901
-    mol: Chem.Mol,
-    *,
-    largest_fragment: bool,
-    no_salts: bool,
-    no_isotopes: bool,
-    no_stereo: bool,
-    allowed_elements: Collection[int] | None,
-    neutralize: bool,
-) -> Chem.Mol | None:
-    """Applies the selected steps to a molecule, which is None if it is invalid afterwards."""
-    if mol.GetNumAtoms() == 0:
-        return None
-    try:
-        if largest_fragment:
-            mol = rdMolStandardize.LargestFragmentChooser().choose(mol)
-        mol = Chem.RemoveAllHs(mol)
-        if mol.GetNumAtoms() == 0:
-            return None
-        if no_salts:
-            stripped = _strip(mol, False)
-            if stripped is None or stripped.GetNumAtoms() == 0:
-                return None
-            mol = stripped
-        if neutralize:
-            mol = rdMolStandardize.Uncharger().uncharge(mol)
-        if no_isotopes:
-            for atom in mol.GetAtoms():  # type: ignore[no-untyped-call,unused-ignore]
-                atom.SetIsotope(0)
-        if no_stereo:
-            Chem.RemoveStereochemistry(mol)
-        if allowed_elements and any(
-            atom.GetAtomicNum() not in allowed_elements
-            for atom in mol.GetAtoms()  # type: ignore[no-untyped-call,unused-ignore]
-        ):
-            return None
-    except Exception:  # noqa: BLE001
-        return None
-    return mol if mol.GetNumAtoms() > 0 else None
-
-
-def _write_checked(mol: Chem.Mol, isomeric: bool, want_mol: bool, verify: bool) -> Any:
-    """Writes the SMILES of a cleaned molecule and, with `verify`, checks that it parses again.
-
-    With `want_mol` the molecule is the one parsed from the written SMILES.
-    """
-    out = Chem.MolToSmiles(mol, isomericSmiles=isomeric)
-    if not want_mol and not verify:
-        return out or None
-    # the written SMILES may not parse, e.g. F[P-](F)(F)(F)(F)F fails with uncharging.
-    check = _parse(out)
-    if check is None:
-        return None
-    return check if want_mol else out
-
-
-def clean(
+def clean(  # noqa: C901, PLR0913, PLR0915
     inputs: Sequence[Any],
     output: str | None = None,
     *,
@@ -457,7 +437,7 @@ def clean(
     neutralize: bool = False,
     verify: bool = True,
     inplace: bool = False,
-    n_threads: int = -1,  # noqa: ARG001
+    n_threads: int = -1,
     verbose: bool = False,
 ) -> list[Any]:
     """Cleans SMILES or molecules and returns canonical SMILES or molecules.
@@ -493,84 +473,100 @@ def clean(
             SMILES.
         ValueError: If `output` is unknown or not "mol" with `inplace`.
     """
-    want_mol = _want_mol(output or ("mol" if inplace else "smiles"))
+    from rdkit import Chem
+    from rdkit.Chem.MolStandardize import rdMolStandardize
+
+    del n_threads
+
+    want_mol = is_mol_output(output or ("mol" if inplace else "smiles"))
     if inplace and not want_mol:
         raise ValueError("inplace requires output 'mol'")
-    if inplace and _is_smiles_input(inputs):
+    if inplace and is_smiles_input(inputs):
         raise TypeError("inplace requires molecules")
-    read = _read_inputs(inputs) if not inplace else _read_in_place(inputs)
+    read = read_inputs(inputs, copy=not inplace)
     if read is None:
         return []
     is_smiles, items = read
     # SMILES leave isotopes and stereochemistry to the writer, molecules that are not written
     # lose them here.
-    steps = {
-        "largest_fragment": largest_fragment,
-        "no_salts": no_salts,
-        "no_isotopes": no_isotopes if is_smiles and isomeric else (no_isotopes or not isomeric),
-        "no_stereo": no_stereo if is_smiles and isomeric else (no_stereo or not isomeric),
-        "allowed_elements": allowed_elements,
-        "neutralize": neutralize,
-    }
+    drop_isotopes = no_isotopes if is_smiles and isomeric else (no_isotopes or not isomeric)
+    drop_stereo = no_stereo if is_smiles and isomeric else (no_stereo or not isomeric)
     if is_smiles and not isomeric:
-        steps["no_isotopes"] = steps["no_stereo"] = False
+        drop_isotopes = drop_stereo = False
+
+    def clean_mol(mol: Chem.Mol) -> Chem.Mol | None:  # noqa: C901
+        """Applies the selected steps to a molecule, which is None if it is invalid afterwards."""
+        if mol.GetNumAtoms() == 0:
+            return None
+        try:
+            if largest_fragment:
+                mol = rdMolStandardize.LargestFragmentChooser().choose(mol)
+            mol = Chem.RemoveAllHs(mol)
+            if mol.GetNumAtoms() == 0:
+                return None
+            if no_salts:
+                stripped = strip_mol(mol, False)
+                if stripped is None or stripped.GetNumAtoms() == 0:
+                    return None
+                mol = stripped
+            if neutralize:
+                mol = rdMolStandardize.Uncharger().uncharge(mol)
+            if drop_isotopes:
+                for atom in mol.GetAtoms():  # type: ignore[no-untyped-call,unused-ignore]
+                    atom.SetIsotope(0)
+            if drop_stereo:
+                Chem.RemoveStereochemistry(mol)
+            if allowed_elements and any(
+                atom.GetAtomicNum() not in allowed_elements
+                for atom in mol.GetAtoms()  # type: ignore[no-untyped-call,unused-ignore]
+            ):
+                return None
+        except Exception:  # noqa: BLE001
+            return None
+        return mol if mol.GetNumAtoms() > 0 else None
+
+    def write_smiles(mol: Chem.Mol) -> Any:
+        """Writes the SMILES of a cleaned molecule and, with `verify`, checks that it parses again.
+
+        With `want_mol` the molecule is the one parsed from the written SMILES. The result is None
+        if RDKit fails.
+        """
+        try:
+            out = Chem.MolToSmiles(mol, isomericSmiles=isomeric)
+            if not want_mol and not verify:
+                return out or None
+            # the written SMILES may not parse, e.g. F[P-](F)(F)(F)(F)F fails with uncharging.
+            check = parse_smiles(out)
+            if check is None:
+                return None
+            return check if want_mol else out
+        except Exception:  # noqa: BLE001
+            return None
+
     results: list[Any] = []
-    for item in _bar(items, len(items), "Cleaning", verbose):
-        mol = _parse(item) if is_smiles else item
-        cleaned = None if mol is None else _clean_mol(mol, **steps)  # type: ignore[arg-type]
+    for item in progress_bar(items, len(items), "Cleaning", verbose):
+        mol = item if isinstance(item, Chem.Mol) else parse_smiles(item)
+        cleaned = None if mol is None else clean_mol(mol)
         if inplace:
-            results.append(_replace(item, cleaned))  # type: ignore[arg-type]
+            if mol is not None and cleaned is not None:
+                mol.__init__(cleaned)  # type: ignore[misc]
+            results.append(cleaned is not None)
         elif cleaned is None:
             results.append(None)
         elif not is_smiles and want_mol:
             results.append(cleaned)
         else:
-            results.append(_safe_write(cleaned, isomeric, want_mol, verify))
+            results.append(write_smiles(cleaned))
     return results
 
 
-def _read_in_place(inputs: Sequence[Any]) -> tuple[bool, Inputs] | None:
-    """Reads molecules without copying them."""
-    if len(inputs) == 0:
-        return None
-    if not all(isinstance(m, Chem.Mol) for m in inputs):
-        raise TypeError("inputs must be all SMILES or all molecules")
-    return False, list(inputs)
-
-
-def _replace(mol: Chem.Mol, cleaned: Chem.Mol | None) -> bool:
-    """Overwrites a molecule with its cleaned version, if there is one."""
-    if cleaned is None:
-        return False
-    mol.__init__(cleaned)  # type: ignore[misc]
-    return True
-
-
-def _safe_write(mol: Chem.Mol, isomeric: bool, want_mol: bool, verify: bool) -> Any:
-    try:
-        return _write_checked(mol, isomeric, want_mol, verify)
-    except Exception:  # noqa: BLE001
-        return None
-
-
-def _murcko(mol: Chem.Mol, generic: bool, include_chirality: bool) -> Chem.Mol:
-    scaffold: Chem.Mol = MurckoScaffold.GetScaffoldForMol(mol)  # type: ignore[no-untyped-call]
-    if generic:
-        scaffold = MurckoScaffold.MakeScaffoldGeneric(scaffold)  # type: ignore[no-untyped-call]
-    if not include_chirality:
-        for atom in scaffold.GetAtoms():  # type: ignore[no-untyped-call,unused-ignore]
-            atom.SetIsotope(0)
-        Chem.RemoveStereochemistry(scaffold)
-    return scaffold
-
-
-def murcko_scaffolds(
+def murcko_scaffolds(  # noqa: PLR0913
     inputs: Sequence[Any],
     output: str = "smiles",
     *,
     generic: bool = False,
     include_chirality: bool = True,
-    n_threads: int = -1,  # noqa: ARG001
+    n_threads: int = -1,
     verbose: bool = False,
 ) -> list[Any]:
     """Computes Murcko scaffolds like `MurckoScaffold.GetScaffoldForMol`.
@@ -595,17 +591,26 @@ def murcko_scaffolds(
         TypeError: If the items are neither all SMILES nor all molecules.
         ValueError: If `output` is unknown.
     """
-    return _apply(
-        inputs,
-        output,
-        "Murcko scaffolds",
-        verbose,
-        lambda mol: _murcko(mol, generic, include_chirality),
-        verify=False,
-    )
+    from rdkit import Chem
+    from rdkit.Chem.Scaffolds import MurckoScaffold
+
+    del n_threads
+
+    def murcko(mol: Chem.Mol) -> Chem.Mol:
+        """Computes the Murcko scaffold of a molecule."""
+        scaffold: Chem.Mol = MurckoScaffold.GetScaffoldForMol(mol)  # type: ignore[no-untyped-call]
+        if generic:
+            scaffold = MurckoScaffold.MakeScaffoldGeneric(scaffold)  # type: ignore[no-untyped-call]
+        if not include_chirality:
+            for atom in scaffold.GetAtoms():  # type: ignore[no-untyped-call,unused-ignore]
+                atom.SetIsotope(0)
+            Chem.RemoveStereochemistry(scaffold)
+        return scaffold
+
+    return apply_op(inputs, output, "Murcko scaffolds", verbose, murcko, verify=False)
 
 
-def _enumerator(
+def get_enumerator(  # noqa: PLR0913, PLR0917
     max_tautomers: int,
     max_transforms: int,
     remove_sp3_stereo: bool,
@@ -614,6 +619,9 @@ def _enumerator(
     reassign_stereo: bool,
     v1: bool,
 ) -> rdMolStandardize.TautomerEnumerator:
+    """Creates a tautomer enumerator with the given limits and stereochemistry handling."""
+    from rdkit.Chem.MolStandardize import rdMolStandardize
+
     enumerator = (
         rdMolStandardize.GetV1TautomerEnumerator() if v1 else rdMolStandardize.TautomerEnumerator()
     )
@@ -633,7 +641,7 @@ def _enumerator(
     return enumerator
 
 
-def canonical_tautomers(
+def canonical_tautomers(  # noqa: PLR0913
     inputs: Sequence[Any],
     output: str = "smiles",
     *,
@@ -644,7 +652,7 @@ def canonical_tautomers(
     remove_isotopic_hs: bool = True,
     reassign_stereo: bool = True,
     v1: bool = False,
-    n_threads: int = -1,  # noqa: ARG001
+    n_threads: int = -1,
     verbose: bool = False,
 ) -> list[Any]:
     """Canonicalizes tautomers like `TautomerEnumerator.Canonicalize`.
@@ -674,7 +682,9 @@ def canonical_tautomers(
         TypeError: If the items are neither all SMILES nor all molecules.
         ValueError: If `output` is unknown.
     """
-    enumerator = _enumerator(
+    del n_threads
+
+    enumerator = get_enumerator(
         max_tautomers,
         max_transforms,
         remove_sp3_stereo,
@@ -683,12 +693,12 @@ def canonical_tautomers(
         reassign_stereo,
         v1,
     )
-    return _apply(
+    return apply_op(
         inputs, output, "Canonical tautomers", verbose, enumerator.Canonicalize, verify=True
     )
 
 
-def enumerate_tautomers(
+def enumerate_tautomers(  # noqa: PLR0913
     inputs: Sequence[Any],
     output: str = "smiles",
     *,
@@ -699,7 +709,7 @@ def enumerate_tautomers(
     remove_isotopic_hs: bool = True,
     reassign_stereo: bool = True,
     v1: bool = False,
-    n_threads: int = -1,  # noqa: ARG001
+    n_threads: int = -1,
     verbose: bool = False,
 ) -> list[Any]:
     """Enumerates all tautomers like `TautomerEnumerator.Enumerate`.
@@ -730,8 +740,10 @@ def enumerate_tautomers(
         TypeError: If the items are neither all SMILES nor all molecules.
         ValueError: If `output` is unknown.
     """
-    want_mol = _want_mol(output)
-    enumerator = _enumerator(
+    del n_threads
+
+    want_mol = is_mol_output(output)
+    enumerator = get_enumerator(
         max_tautomers,
         max_transforms,
         remove_sp3_stereo,
@@ -740,20 +752,20 @@ def enumerate_tautomers(
         reassign_stereo,
         v1,
     )
-    read = _read_inputs(inputs)
+    read = read_inputs(inputs)
     if read is None:
         return []
     is_smiles, items = read
     results: list[Any] = []
-    for item in _bar(items, len(items), "Enumerating tautomers", verbose):
-        mol = _parse(item) if is_smiles else item
+    for item in progress_bar(items, len(items), "Enumerating tautomers", verbose):
+        mol = parse_smiles(item) if is_smiles else item
         if mol is None:
             results.append(None)
             continue
         try:
             found = enumerator.Enumerate(mol)
-            status = STATUS[int(found.status)]
-            tautomers = [_finish(t, want_mol, verify=False) for t in found.tautomers]
+            status = get_args(TautomerStatus)[int(found.status)]
+            tautomers = [finish_mol(t, want_mol, verify=False) for t in found.tautomers]
         except Exception:  # noqa: BLE001
             results.append(None)
             continue
@@ -764,7 +776,7 @@ def enumerate_tautomers(
 def score_tautomers(
     inputs: Sequence[Any],
     *,
-    n_threads: int = -1,  # noqa: ARG001
+    n_threads: int = -1,
     verbose: bool = False,
 ) -> list[int | None]:
     """Scores tautomers like `TautomerEnumerator.ScoreTautomer`.
@@ -783,13 +795,17 @@ def score_tautomers(
     Raises:
         TypeError: If the items are neither all SMILES nor all molecules.
     """
-    read = _read_inputs(inputs)
+    from rdkit.Chem.MolStandardize import rdMolStandardize
+
+    del n_threads
+
+    read = read_inputs(inputs)
     if read is None:
         return []
     is_smiles, items = read
     scores: list[int | None] = []
-    for item in _bar(items, len(items), "Scoring tautomers", verbose):
-        mol = _parse(item) if is_smiles else item
+    for item in progress_bar(items, len(items), "Scoring tautomers", verbose):
+        mol = parse_smiles(item) if is_smiles else item
         try:
             scores.append(
                 None if mol is None else int(rdMolStandardize.TautomerEnumerator.ScoreTautomer(mol))
@@ -799,27 +815,11 @@ def score_tautomers(
     return scores
 
 
-def _pick(enumerator: rdMolStandardize.TautomerEnumerator, group: Sequence[Any]) -> Chem.Mol | None:
-    """Picks the best tautomer of one group, which is None if the group is invalid."""
-    read = _read_inputs(group)
-    if read is None:
-        return None
-    is_smiles, items = read
-    # an invalid item makes the group invalid.
-    mols = [_parse(i) if is_smiles else i for i in items]
-    if any(m is None for m in mols):
-        return None
-    try:
-        return enumerator.PickCanonical(mols)
-    except Exception:  # noqa: BLE001
-        return None
-
-
 def pick_canonical_tautomers(
     groups: Sequence[Sequence[Any]],
     output: str = "smiles",
     *,
-    n_threads: int = -1,  # noqa: ARG001
+    n_threads: int = -1,
     verbose: bool = False,
 ) -> list[Any]:
     """Picks the best tautomer of each group like `PickCanonical`.
@@ -840,27 +840,50 @@ def pick_canonical_tautomers(
         TypeError: If the items are neither all SMILES nor all molecules.
         ValueError: If `output` is unknown.
     """
-    want_mol = _want_mol(output)
+    del n_threads
+
+    want_mol = is_mol_output(output)
     groups = list(groups)
     # reads every group first, so a wrong item type raises before any work.
     for group in groups:
-        _read_inputs(group)
-    enumerator = _enumerator(1000, 1000, True, True, True, True, False)
+        read_inputs(group)
+    enumerator = get_enumerator(1000, 1000, True, True, True, True, False)
+
+    def pick(group: Sequence[Any]) -> Chem.Mol | None:
+        """Picks the best tautomer of one group, which is None if the group is invalid."""
+        read = read_inputs(group)
+        if read is None:
+            return None
+        is_smiles, items = read
+        # an invalid item makes the group invalid.
+        mols = [parse_smiles(i) if is_smiles else i for i in items]
+        if any(m is None for m in mols):
+            return None
+        try:
+            return enumerator.PickCanonical(mols)
+        except Exception:  # noqa: BLE001
+            return None
+
     return [
-        _finish(_pick(enumerator, group), want_mol, verify=True)
-        for group in _bar(groups, len(groups), "Picking canonical tautomers", verbose, "group")
+        finish_mol(pick(group), want_mol, verify=True)
+        for group in progress_bar(
+            groups, len(groups), "Picking canonical tautomers", verbose, "group"
+        )
     ]
 
 
 # fingerprint files and arrays
 
 
-def _n_blocks(n_bits: int) -> int:
+def count_blocks(n_bits: int) -> int:
+    """Counts the 64-bit blocks needed for `n_bits` bits."""
     return -(-n_bits // 64)
 
 
-def _pack_bits(bits: NDArray[np.uint8]) -> NDArray[np.uint64]:
+def pack_bits(bits: NDArray[np.uint8]) -> NDArray[np.uint64]:
     """Packs a 2D array of 0 and 1 into little-endian 64-bit blocks per row."""
+    import numpy as np
+
     if bits.max() > 1:
         raise ValueError("Fingerprints must only contain the values 0 and 1")
     # pads to whole 64-bit blocks, as bits are stored as little-endian blocks.
@@ -868,28 +891,20 @@ def _pack_bits(bits: NDArray[np.uint8]) -> NDArray[np.uint64]:
     return np.ascontiguousarray(np.packbits(padded, axis=1, bitorder="little")).view("<u8")
 
 
-def _check_blocks(blocks: NDArray[np.uint64], n_bits: int) -> NDArray[np.uint64]:
-    """Checks packed blocks against the number of bits and converts them to little-endian."""
-    n_blocks = _n_blocks(n_bits)
-    if blocks.shape[1] != n_blocks:
-        raise ValueError(
-            f"{n_bits} bits need {n_blocks} blocks, but the array has {blocks.shape[1]}"
-        )
-    little = np.ascontiguousarray(blocks, dtype="<u8")
-    padding = -n_bits % 64
-    if padding and (little[:, -1] >> np.uint64(64 - padding)).any():
-        raise ValueError("The padding bits beyond n_bits must be zero")
-    return little
-
-
-def _unpack_blocks(blocks: NDArray[np.uint64], n_bits: int) -> NDArray[np.uint8]:
+def unpack_blocks(blocks: NDArray[np.uint64], n_bits: int) -> NDArray[np.uint8]:
     """Unpacks little-endian 64-bit blocks into a uint8 NDArray with one bit per column."""
+    import numpy as np
+
     bits = np.unpackbits(blocks.view(np.uint8), axis=1, bitorder="little")
     return np.ascontiguousarray(bits[:, :n_bits])
 
 
-def _bit_vects_to_blocks(fps: Sequence[ExplicitBitVect]) -> tuple[NDArray[np.uint64], int]:
+def bit_vects_to_blocks(fps: Sequence[ExplicitBitVect]) -> tuple[NDArray[np.uint64], int]:
     """Copies the bits of bit vectors into packed 64-bit blocks and returns them with `n_bits`."""
+    import numpy as np
+    from rdkit import DataStructs
+    from rdkit.DataStructs.cDataStructs import ExplicitBitVect
+
     if not all(isinstance(fp, ExplicitBitVect) for fp in fps):
         raise TypeError("fingerprints must be RDKit ExplicitBitVect objects")
     if len(fps) == 0:
@@ -897,7 +912,7 @@ def _bit_vects_to_blocks(fps: Sequence[ExplicitBitVect]) -> tuple[NDArray[np.uin
     n_bits = fps[0].GetNumBits()
     if any(fp.GetNumBits() != n_bits for fp in fps):
         raise ValueError("Inconsistent fingerprint lengths")
-    width = _n_blocks(n_bits) * 8
+    width = count_blocks(n_bits) * 8
     rows = np.zeros((len(fps), width), dtype=np.uint8)
     for i, fp in enumerate(fps):
         raw = DataStructs.BitVectToBinaryText(fp)
@@ -905,7 +920,7 @@ def _bit_vects_to_blocks(fps: Sequence[ExplicitBitVect]) -> tuple[NDArray[np.uin
     return rows.view("<u8"), n_bits
 
 
-def _write_blocks(path: StrPath, blocks: NDArray[np.uint64], n_fps: int, n_bits: int) -> None:
+def write_blocks(path: StrPath, blocks: NDArray[np.uint64], n_fps: int, n_bits: int) -> None:
     """Writes the file: a header, then the little-endian blocks. No file is left on failure."""
     target = Path(path)
     try:
@@ -917,7 +932,7 @@ def _write_blocks(path: StrPath, blocks: NDArray[np.uint64], n_fps: int, n_bits:
         raise
 
 
-def save_fingerprints(
+def save_fingerprints(  # noqa: C901
     py_fps: Sequence[ExplicitBitVect] | NDArray[np.uint8] | NDArray[np.uint64],
     filename: StrPath,
     *,
@@ -939,6 +954,21 @@ def save_fingerprints(
             `n_bits` is missing, unexpected, does not match the blocks, or the padding is not zero.
         OSError: If the file cannot be opened for sequences of RDKit fingerprints.
     """
+    import numpy as np
+
+    def check_blocks(blocks: NDArray[np.uint64], bits: int) -> NDArray[np.uint64]:
+        """Checks packed blocks against the number of bits and converts them to little-endian."""
+        n_blocks = count_blocks(bits)
+        if blocks.shape[1] != n_blocks:
+            raise ValueError(
+                f"{bits} bits need {n_blocks} blocks, but the array has {blocks.shape[1]}"
+            )
+        little = np.ascontiguousarray(blocks, dtype="<u8")
+        padding = -bits % 64
+        if padding and (little[:, -1] >> np.uint64(64 - padding)).any():
+            raise ValueError("The padding bits beyond n_bits must be zero")
+        return little
+
     is_packed = isinstance(py_fps, np.ndarray) and py_fps.dtype.type is np.uint64
     if is_packed and n_bits is None:
         raise ValueError("n_bits is required for packed uint64 arrays")
@@ -946,9 +976,9 @@ def save_fingerprints(
         raise ValueError("n_bits is only used for packed uint64 arrays")
 
     if not isinstance(py_fps, np.ndarray):
-        blocks, bits = _bit_vects_to_blocks(py_fps)
+        blocks, bits = bit_vects_to_blocks(py_fps)
         try:
-            _write_blocks(filename, blocks, len(py_fps), bits)
+            write_blocks(filename, blocks, len(py_fps), bits)
         except OSError as e:
             raise OSError(f"Could not open {filename}: {e}") from e
         return
@@ -967,20 +997,20 @@ def save_fingerprints(
     elif bits_per_fp < 1:
         raise ValueError("Fingerprints must have at least one bit")
     elif is_packed:
-        blocks_out = _check_blocks(np.asarray(py_fps, dtype=np.uint64), bits_per_fp)
+        blocks_out = check_blocks(np.asarray(py_fps, dtype=np.uint64), bits_per_fp)
     else:
-        blocks_out = _pack_bits(np.asarray(py_fps, dtype=np.uint8))
-    _write_blocks(filename, blocks_out, n_fps, bits_per_fp)
+        blocks_out = pack_bits(np.asarray(py_fps, dtype=np.uint8))
+    write_blocks(filename, blocks_out, n_fps, bits_per_fp)
 
 
-def _read_header(path: StrPath) -> tuple[int, int, int]:
+def read_header(path: StrPath) -> tuple[int, int, int]:
     """Reads and checks the header: returns the number of fingerprints and bits, and the size."""
     size = Path(path).stat().st_size
     if size < HEADER_SIZE:
         raise ValueError("Invalid or empty binary footprint file")
     with Path(path).open("rb") as file:
         n_fps, n_bits = struct.unpack("<II", file.read(HEADER_SIZE))
-    if n_fps and size < HEADER_SIZE + n_fps * _n_blocks(n_bits) * 8:
+    if n_fps and size < HEADER_SIZE + n_fps * count_blocks(n_bits) * 8:
         raise ValueError(
             f"Corrupt or truncated fingerprint file: header declares {n_fps} fingerprints of "
             f"{n_bits} bits, but the file has only {size} bytes"
@@ -988,12 +1018,14 @@ def _read_header(path: StrPath) -> tuple[int, int, int]:
     return n_fps, n_bits, size
 
 
-def _read_blocks(path: StrPath, offset: int = 0, limit: int = 0) -> tuple[NDArray[np.uint64], int]:
+def read_blocks(path: StrPath, offset: int = 0, limit: int = 0) -> tuple[NDArray[np.uint64], int]:
     """Reads the blocks of fingerprints `offset` to `offset + limit` (0 for all) of a file."""
-    n_fps, n_bits, _ = _read_header(path)
+    import numpy as np
+
+    n_fps, n_bits, _ = read_header(path)
     if n_fps == 0:
         return np.zeros((0, 0), dtype=np.uint64), 0
-    n_blocks = _n_blocks(n_bits)
+    n_blocks = count_blocks(n_bits)
     start = min(offset, n_fps)
     count = n_fps - start if limit == 0 else min(limit, n_fps - start)
     with Path(path).open("rb") as file:
@@ -1002,18 +1034,17 @@ def _read_blocks(path: StrPath, offset: int = 0, limit: int = 0) -> tuple[NDArra
     return blocks.astype(np.uint64, copy=False).reshape(count, n_blocks), n_bits
 
 
-def _bit_vects_from_bits(bits: NDArray[np.uint8]) -> list[ExplicitBitVect]:
-    fps: list[ExplicitBitVect] = []
-    for row in bits:
-        fp = ExplicitBitVect(bits.shape[1])
-        fp.SetBitsFromList(np.flatnonzero(row).tolist())
-        fps.append(fp)
-    return fps
-
-
+@overload
+def load_fingerprints(
+    filename: StrPath, *, output: Literal["bitvect"] = "bitvect"
+) -> list[ExplicitBitVect]: ...
+@overload
+def load_fingerprints(filename: StrPath, *, output: Literal["unpacked"]) -> NDArray[np.uint8]: ...
+@overload
+def load_fingerprints(filename: StrPath, *, output: Literal["packed"]) -> NDArray[np.uint64]: ...
 def load_fingerprints(
     filename: StrPath, *, output: FpOutput = "bitvect"
-) -> Any:  # list[ExplicitBitVect] | NDArray[np.uint8] | NDArray[np.uint64]
+) -> list[ExplicitBitVect] | NDArray[np.uint8] | NDArray[np.uint64]:
     """Loads a sequence of fingerprints from a binary file created with `save_fingerprints`.
 
     Args:
@@ -1028,20 +1059,29 @@ def load_fingerprints(
     Raises:
         ValueError: If `output` is unknown or the file is truncated or corrupt.
     """
-    _check_output(output)
+    import numpy as np
+    from rdkit.DataStructs.cDataStructs import ExplicitBitVect
+
+    check_output(output)
     path = Path(filename)
     if path.stat().st_size < HEADER_SIZE:
         raise ValueError("Corrupt or truncated fingerprint file: missing header")
-    blocks, n_bits = _read_blocks(path)
+    blocks, n_bits = read_blocks(path)
     if blocks.shape[0] == 0:
-        return [] if output == "bitvect" else np.zeros((0, 0), dtype=_DTYPES[output])
+        if output == "bitvect":
+            return []
+        return blocks if output == "packed" else np.zeros((0, 0), dtype=np.uint8)
     if output == "packed":
         return blocks
-    bits = _unpack_blocks(blocks, n_bits)
-    return _bit_vects_from_bits(bits) if output == "bitvect" else bits
-
-
-_DTYPES = {"unpacked": np.uint8, "packed": np.uint64}
+    bits = unpack_blocks(blocks, n_bits)
+    if output != "bitvect":
+        return bits
+    fps: list[ExplicitBitVect] = []
+    for row in bits:
+        fp = ExplicitBitVect(bits.shape[1])
+        fp.SetBitsFromList(np.flatnonzero(row).tolist())
+        fps.append(fp)
+    return fps
 
 
 @deprecated("Use `load_fingerprints(filename, output='unpacked')` instead.")
@@ -1057,7 +1097,7 @@ def load_fingerprints_as_ndarray(filename: StrPath) -> NDArray[np.uint8]:
     Raises:
         ValueError: If the file is truncated or corrupt.
     """
-    return load_fingerprints(filename, output="unpacked")  # type: ignore[no-any-return]
+    return load_fingerprints(filename, output="unpacked")
 
 
 def to_matrix(vector: NDArray[np.float64], n: int, diagonal: float = 0.0) -> NDArray[np.float64]:
@@ -1071,6 +1111,8 @@ def to_matrix(vector: NDArray[np.float64], n: int, diagonal: float = 0.0) -> NDA
     Returns:
         The 2D matrix with 0.0 on the diagonal.
     """
+    import numpy as np
+
     if vector.ndim != 1:
         raise ValueError("must be 1D array")
     if vector.size != n * (n - 1) // 2:
@@ -1087,6 +1129,7 @@ def to_matrix(vector: NDArray[np.float64], n: int, diagonal: float = 0.0) -> NDA
     return arr
 
 
+@overload
 def get_morgan_fps(
     mols: Sequence[Chem.Mol],
     radius: int = 2,
@@ -1094,8 +1137,37 @@ def get_morgan_fps(
     n_threads: int = -1,
     *,
     verbose: bool = False,
+    output: Literal["bitvect"] = "bitvect",
+) -> tuple[ExplicitBitVect, ...]: ...
+@overload
+def get_morgan_fps(
+    mols: Sequence[Chem.Mol],
+    radius: int = 2,
+    n_bits: int = 2048,
+    n_threads: int = -1,
+    *,
+    verbose: bool = False,
+    output: Literal["unpacked"],
+) -> NDArray[np.uint8]: ...
+@overload
+def get_morgan_fps(
+    mols: Sequence[Chem.Mol],
+    radius: int = 2,
+    n_bits: int = 2048,
+    n_threads: int = -1,
+    *,
+    verbose: bool = False,
+    output: Literal["packed"],
+) -> NDArray[np.uint64]: ...
+def get_morgan_fps(  # noqa: PLR0913
+    mols: Sequence[Chem.Mol],
+    radius: int = 2,
+    n_bits: int = 2048,
+    n_threads: int = -1,
+    *,
+    verbose: bool = False,
     output: FpOutput = "bitvect",
-) -> Any:  # tuple[ExplicitBitVect, ...] | NDArray[np.uint8] | NDArray[np.uint64]
+) -> tuple[ExplicitBitVect, ...] | NDArray[np.uint8] | NDArray[np.uint64]:
     """Converts RDKit molecules to Morgan fingerprints.
 
     Args:
@@ -1115,7 +1187,11 @@ def get_morgan_fps(
     Raises:
         ValueError: If `output` is unknown.
     """
-    _check_output(output)
+    import numpy as np
+    from rdkit.Chem import rdFingerprintGenerator as rdFPGen
+    from tqdm.auto import tqdm
+
+    check_output(output)
     n_threads = n_threads if n_threads > 0 else cpu_count()
     morgan_gen = rdFPGen.GetMorganGenerator(radius=radius, fpSize=n_bits)
     step = max(MIN_FP_STEP, n_threads * 64) if verbose else max(len(mols), 1)
@@ -1134,18 +1210,18 @@ def get_morgan_fps(
     if output == "bitvect":
         return fps
     blocks = (
-        _bit_vects_to_blocks(fps)[0] if fps else np.zeros((0, _n_blocks(n_bits)), dtype=np.uint64)
+        bit_vects_to_blocks(fps)[0] if fps else np.zeros((0, count_blocks(n_bits)), dtype=np.uint64)
     )
-    return _unpack_blocks(blocks, n_bits) if output == "unpacked" else blocks
+    return unpack_blocks(blocks, n_bits) if output == "unpacked" else blocks
 
 
-def save_morgan_fps_from_smiles(
+def save_morgan_fps_from_smiles(  # noqa: PLR0913
     smiles: Sequence[str],
     filename: StrPath,
     radius: int = 2,
     n_bits: int = 2048,
     *,
-    n_threads: int = -1,  # noqa: ARG001
+    n_threads: int = -1,
     verbose: bool = False,
 ) -> None:
     """Computes Morgan fingerprints of SMILES and saves them to a binary file.
@@ -1161,96 +1237,100 @@ def save_morgan_fps_from_smiles(
     Raises:
         ValueError: If a SMILES is invalid (no file is written) or `n_bits` is zero.
     """
+    from rdkit import Chem
+    from rdkit.Chem import rdFingerprintGenerator as rdFPGen
+
+    del n_threads
+
     if n_bits == 0:
         raise ValueError("n_bits must be positive")
     if len(smiles) >= MAX_FILE_COUNT:
         raise ValueError("Too many fingerprints for the file format (max 2^32-1)")
     generator = rdFPGen.GetMorganGenerator(radius=radius, fpSize=n_bits)
     fps: list[ExplicitBitVect] = []
-    for i, smi in enumerate(_bar(smiles, len(smiles), "Fingerprinting SMILES", verbose)):
+    for i, smi in enumerate(progress_bar(smiles, len(smiles), "Fingerprinting SMILES", verbose)):
         mol = Chem.MolFromSmiles(smi)
         if mol is None:
             raise ValueError(f"Could not convert SMILES {i}: {smi}")
         fps.append(generator.GetFingerprint(mol))
-    blocks, bits = _bit_vects_to_blocks(fps)
-    _write_blocks(filename, blocks, len(fps), bits)
+    blocks, bits = bit_vects_to_blocks(fps)
+    write_blocks(filename, blocks, len(fps), bits)
 
 
 # similarity
 
-_POPCOUNT = np.array([i.bit_count() for i in range(256)], dtype=np.uint8)
+
+@cache
+def get_popcount_base() -> NDArray[np.uint8]:
+    """Creates the table with the number of set bits of each byte value, once."""
+    import numpy as np
+
+    return np.array([i.bit_count() for i in range(256)], dtype=np.uint8)
 
 
-def _popcount(blocks: NDArray[np.uint64]) -> NDArray[np.int64]:
+def popcount(blocks: NDArray[np.uint64]) -> NDArray[np.int64]:
     """Counts the set bits per block, summed over the last axis."""
+    import numpy as np
+
     if hasattr(np, "bitwise_count"):
         return np.bitwise_count(blocks).sum(axis=-1, dtype=np.int64)
-    return _POPCOUNT[blocks.view(np.uint8)].sum(axis=-1, dtype=np.int64)  # pragma: no cover
+    return get_popcount_base()[blocks.view(np.uint8)].sum(
+        axis=-1, dtype=np.int64
+    )  # pragma: no cover
 
 
-class _Fps:
-    """Packed fingerprints: blocks per row and the bits per fingerprint, if known."""
-
-    def __init__(self, blocks: NDArray[np.uint64], n_bits: int | None) -> None:
-        self.blocks = blocks
-        self.n_bits = n_bits
-
-    @property
-    def n_fps(self) -> int:
-        return int(self.blocks.shape[0])
-
-
-_ARRAY_TYPE_ERROR = (
-    "Fingerprint arrays must be 2D with dtype uint8 (bits) or uint64 (packed blocks)"
-)
-
-
-def _extract(obj: Any) -> _Fps:
+def extract_fps(obj: Any) -> Fps:
     """Reads bit vectors or an array of bits or packed blocks."""
+    import numpy as np
+
     if isinstance(obj, np.ndarray):
         if obj.ndim != ARRAY_NDIM:
-            raise TypeError(_ARRAY_TYPE_ERROR)
+            raise TypeError(ARRAY_TYPE_ERROR)
         if obj.dtype == np.dtype(np.uint8):
             n_fps, n_bits = obj.shape
             if n_fps == 0:
-                return _Fps(np.zeros((0, _n_blocks(n_bits)), dtype=np.uint64), n_bits)
+                return Fps(np.zeros((0, count_blocks(n_bits)), dtype=np.uint64), n_bits)
             if n_bits == 0:
                 raise ValueError("Fingerprints must have at least one bit")
             if obj.max() > 1:
                 raise ValueError("Fingerprint arrays must contain only 0 and 1")
-            return _Fps(_pack_bits(obj).astype(np.uint64, copy=False), n_bits)
+            return Fps(pack_bits(obj).astype(np.uint64, copy=False), n_bits)
         if obj.dtype == np.dtype(np.uint64) and obj.dtype.isnative:
-            return _Fps(np.ascontiguousarray(obj), None)
-        raise TypeError(_ARRAY_TYPE_ERROR)
-    blocks, n_bits = _bit_vects_to_blocks(list(obj))
+            return Fps(np.ascontiguousarray(obj), None)
+        raise TypeError(ARRAY_TYPE_ERROR)
+    blocks, n_bits = bit_vects_to_blocks(list(obj))
     if blocks.shape[0] == 0:
-        return _Fps(blocks.astype(np.uint64), n_bits)
-    return _Fps(blocks.astype(np.uint64, copy=False), n_bits)
+        return Fps(blocks.astype(np.uint64), n_bits)
+    return Fps(blocks.astype(np.uint64, copy=False), n_bits)
 
 
-def _check_same_bits(a: _Fps, b: _Fps) -> None:
+def check_same_bits(a: Fps, b: Fps) -> None:
+    """Raises a ValueError if the fingerprints differ in bits or blocks."""
     bits_differ = a.n_bits is not None and b.n_bits is not None and a.n_bits != b.n_bits
     if bits_differ or a.blocks.shape[1] != b.blocks.shape[1]:
         raise ValueError("Fingerprint bit mismatch")
 
 
-def _parse_agg(agg: str | None) -> str:
+def parse_agg(agg: str | None) -> str:
+    """Lowercases `agg`, where None means "full", and checks that it is known."""
     value = (agg or "full").lower()
     if value not in {"mean", "max", "min", "full"}:
         raise ValueError("Invalid aggregation type. Choose 'full', 'mean', 'max', or 'min'.")
     return value
 
 
-def _similarity_rows(
+def similarity_rows(
     left: NDArray[np.uint64], right: NDArray[np.uint64]
 ) -> Iterator[tuple[int, NDArray[np.float64]]]:
     """Yields the Tanimoto similarities of chunks of rows of `left` to all of `right`."""
-    pop_right = _popcount(right)
-    pop_left = _popcount(left)
+    import numpy as np
+
+    pop_right = popcount(right)
+    pop_left = popcount(left)
     step = max(1, CHUNK_ELEMENTS // max(1, right.shape[0] * right.shape[1]))
     for start in range(0, left.shape[0], step):
         rows = left[start : start + step]
-        common = _popcount(rows[:, None, :] & right[None, :, :])
+        common = popcount(rows[:, None, :] & right[None, :, :])
         total = pop_left[start : start + step, None] + pop_right[None, :]
         denominator = total - common
         # no bits at all, in either fingerprint, count as dissimilar.
@@ -1258,44 +1338,41 @@ def _similarity_rows(
         yield start, sim
 
 
-def _aggregate(sim: NDArray[np.float64], agg: str) -> NDArray[np.float64]:
-    result: NDArray[np.float64] = getattr(np, agg if agg != "mean" else "mean")(sim, axis=1)
-    return result
+def bulk_similarity(left: Fps, right: Fps, agg: str) -> NDArray[np.float64]:
+    """Computes the Tanimoto similarities of all pairs, or an aggregate per row of `left`."""
+    import numpy as np
 
-
-def _bulk(left: _Fps, right: _Fps, agg: str, n_threads: int) -> NDArray[np.float64]:  # noqa: ARG001
     n1, n2 = left.n_fps, right.n_fps
     if n1 == 0 or n2 == 0:
         return np.zeros((n1, n2) if agg == "full" else n1, dtype=np.float64)
-    _check_same_bits(left, right)
+    check_same_bits(left, right)
     if agg == "full":
         out = np.empty((n1, n2), dtype=np.float64)
-        for start, sim in _similarity_rows(left.blocks, right.blocks):
+        for start, sim in similarity_rows(left.blocks, right.blocks):
             out[start : start + sim.shape[0]] = sim
         return out
     agged = np.empty(n1, dtype=np.float64)
-    for start, sim in _similarity_rows(left.blocks, right.blocks):
-        agged[start : start + sim.shape[0]] = _aggregate(sim, agg)
+    for start, sim in similarity_rows(left.blocks, right.blocks):
+        agged[start : start + sim.shape[0]] = getattr(np, agg)(sim, axis=1)
     return agged
 
 
-def _empty_topk(n1: int) -> tuple[NDArray[np.uint32], NDArray[np.float64]]:
-    return np.zeros((n1, 0), dtype=np.uint32), np.zeros((n1, 0), dtype=np.float64)
-
-
-def _topk(
-    left: _Fps, right: _Fps, k: int, offset: int = 0
+def topk_similarity(
+    left: Fps, right: Fps, k: int, offset: int = 0
 ) -> tuple[NDArray[np.uint32], NDArray[np.float64]]:
+    """Finds the top `k` Tanimoto similarities per row of `left`, adding `offset` to the indices."""
+    import numpy as np
+
     n1, n2 = left.n_fps, right.n_fps
     if n1 == 0 or n2 == 0:
-        return _empty_topk(n1)
-    _check_same_bits(left, right)
+        return np.zeros((n1, 0), dtype=np.uint32), np.zeros((n1, 0), dtype=np.float64)
+    check_same_bits(left, right)
     k_actual = min(k, n2)
     indices = np.zeros((n1, k_actual), dtype=np.uint32)
     scores = np.zeros((n1, k_actual), dtype=np.float64)
     if k_actual == 0:
         return indices, scores
-    for start, sim in _similarity_rows(left.blocks, right.blocks):
+    for start, sim in similarity_rows(left.blocks, right.blocks):
         # a stable sort puts the lower index first among equal scores.
         order = np.argsort(-sim, axis=1, kind="stable")[:, :k_actual]
         rows = slice(start, start + sim.shape[0])
@@ -1326,15 +1403,17 @@ def bulk_tanimoto_parallel(
         TypeError: If an array is not 2D with dtype uint8 or uint64.
         ValueError: If the fingerprint lengths differ or a uint8 array has values other than 0 or 1.
     """
-    mode = _parse_agg(agg)
-    return _bulk(_extract(py_fps), _extract(py_fps2), mode, n_threads)
+    del n_threads
+
+    mode = parse_agg(agg)
+    return bulk_similarity(extract_fps(py_fps), extract_fps(py_fps2), mode)
 
 
 def bulk_tanimoto_parallel_topk(
     py_fps: Any,
     py_fps2: Any,
     k: int = 10,
-    n_threads: int = -1,  # noqa: ARG001
+    n_threads: int = -1,
 ) -> tuple[NDArray[np.uint32], NDArray[np.float64]]:
     """Finds the top-K highest similarity scores for each query in memory.
 
@@ -1352,18 +1431,20 @@ def bulk_tanimoto_parallel_topk(
         TypeError: If an array is not 2D with dtype uint8 or uint64.
         ValueError: If the fingerprint lengths differ or a uint8 array has values other than 0 or 1.
     """
-    return _topk(_extract(py_fps), _extract(py_fps2), k)
+    del n_threads
+
+    return topk_similarity(extract_fps(py_fps), extract_fps(py_fps2), k)
 
 
-def _mmap_pair(path1: StrPath, path2: StrPath, offset: int, limit: int) -> tuple[_Fps, _Fps, int]:
+def read_mmap_pair(path1: StrPath, path2: StrPath, offset: int, limit: int) -> tuple[Fps, Fps, int]:
     """Reads the query file and a window of the database file, and the window start."""
-    blocks1, bits1 = _read_blocks(path1)
-    n_db = _read_header(path2)[0]
-    blocks2, bits2 = _read_blocks(path2, offset, limit)
-    return _Fps(blocks1, bits1), _Fps(blocks2, bits2), min(offset, n_db)
+    blocks1, bits1 = read_blocks(path1)
+    n_db = read_header(path2)[0]
+    blocks2, bits2 = read_blocks(path2, offset, limit)
+    return Fps(blocks1, bits1), Fps(blocks2, bits2), min(offset, n_db)
 
 
-def bulk_tanimoto_mmap(
+def bulk_tanimoto_mmap(  # noqa: PLR0913, PLR0917
     path1: StrPath,
     path2: StrPath,
     n_threads: int = -1,
@@ -1385,16 +1466,18 @@ def bulk_tanimoto_mmap(
         A 2D NumPy array with the similarity matrix if agg is None/'full' or
         1D NumPy array of aggregated similarity scores.
     """
-    mode = _parse_agg(agg)
-    left, right, _ = _mmap_pair(path1, path2, db_offset, db_limit)
-    return _bulk(left, right, mode, n_threads)
+    del n_threads
+
+    mode = parse_agg(agg)
+    left, right, _ = read_mmap_pair(path1, path2, db_offset, db_limit)
+    return bulk_similarity(left, right, mode)
 
 
-def bulk_tanimoto_mmap_topk(
+def bulk_tanimoto_mmap_topk(  # noqa: PLR0913, PLR0917
     path1: StrPath,
     path2: StrPath,
     k: int = 10,
-    n_threads: int = -1,  # noqa: ARG001
+    n_threads: int = -1,
     db_offset: int = 0,
     db_limit: int = 0,
 ) -> tuple[NDArray[np.uint32], NDArray[np.float64]]:
@@ -1412,18 +1495,23 @@ def bulk_tanimoto_mmap_topk(
         A tuple with a 2D NumPy array containing the indices of the similarities and
         a 2D NumPy array containing the similarity scores.
     """
-    left, right, start = _mmap_pair(path1, path2, db_offset, db_limit)
-    return _topk(left, right, k, start)
+    del n_threads
+
+    left, right, start = read_mmap_pair(path1, path2, db_offset, db_limit)
+    return topk_similarity(left, right, k, start)
 
 
-def _internal(fps: _Fps, agg: str) -> NDArray[np.float64]:
+def internal_similarity(fps: Fps, agg: str) -> NDArray[np.float64]:
+    """Computes the pairwise similarities within `fps`, condensed or aggregated per fingerprint."""
+    import numpy as np
+
     n = fps.n_fps
     if n == 0:
         return np.zeros(0, dtype=np.float64)
     if agg == "full":
         out = np.zeros(n * (n - 1) // 2, dtype=np.float64)
         offset = 0
-        for start, sim in _similarity_rows(fps.blocks, fps.blocks):
+        for start, sim in similarity_rows(fps.blocks, fps.blocks):
             for row in range(sim.shape[0]):
                 i = start + row
                 size = n - i - 1
@@ -1433,7 +1521,7 @@ def _internal(fps: _Fps, agg: str) -> NDArray[np.float64]:
     out = np.zeros(n, dtype=np.float64)
     if n < ARRAY_NDIM:
         return out
-    for start, sim in _similarity_rows(fps.blocks, fps.blocks):
+    for start, sim in similarity_rows(fps.blocks, fps.blocks):
         rows = np.arange(sim.shape[0])
         sim[rows, start + rows] = {"mean": 0.0, "max": 0.0, "min": 1.0}[agg]
         out[start : start + sim.shape[0]] = (
@@ -1444,7 +1532,7 @@ def _internal(fps: _Fps, agg: str) -> NDArray[np.float64]:
 
 def internal_tanimoto_parallel(
     py_fps: Any,
-    n_threads: int = -1,  # noqa: ARG001
+    n_threads: int = -1,
     agg: Agg | None = None,
 ) -> NDArray[np.float64]:
     """Calculates internal (pairwise) similarities for a dataset.
@@ -1464,13 +1552,15 @@ def internal_tanimoto_parallel(
         TypeError: If an array is not 2D with dtype uint8 or uint64.
         ValueError: If a uint8 array has values other than 0 or 1.
     """
-    mode = _parse_agg(agg)
-    return _internal(_extract(py_fps), mode)
+    del n_threads
+
+    mode = parse_agg(agg)
+    return internal_similarity(extract_fps(py_fps), mode)
 
 
 def internal_tanimoto_mmap(
     path: StrPath,
-    n_threads: int = -1,  # noqa: ARG001
+    n_threads: int = -1,
     agg: Agg | None = None,
 ) -> NDArray[np.float64]:
     """Calculates internal (pairwise) similarities from a binary file.
@@ -1486,9 +1576,11 @@ def internal_tanimoto_mmap(
         using scipy.spatial.distance.squareform.
         Otherwise, returns a 1D array of the aggregated similarity scores.
     """
-    mode = _parse_agg(agg)
-    blocks, n_bits = _read_blocks(path)
-    return _internal(_Fps(blocks, n_bits), mode)
+    del n_threads
+
+    mode = parse_agg(agg)
+    blocks, n_bits = read_blocks(path)
+    return internal_similarity(Fps(blocks, n_bits), mode)
 
 
 def windowed_bulk_tanimoto(
@@ -1522,7 +1614,7 @@ def windowed_bulk_tanimoto(
         )
 
 
-def similarity_search(
+def similarity_search(  # noqa: PLR0913, PLR0917
     query_ids: Sequence[T],
     query: StrPath,
     db_ids: Sequence[T],
@@ -1556,20 +1648,9 @@ def similarity_search(
     return results
 
 
-# the submodules of the package
-
-
-def _alias(name: str, members: dict[str, Any]) -> None:
-    """Registers a submodule of `smiles_fp` that exposes `members`."""
-    module = types.ModuleType(f"smiles_fp.{name}")
-    module.__dict__.update(members)
-    sys.modules[module.__name__] = module
-    setattr(sys.modules[__name__], name, module)
-
-
-def _register_submodules() -> None:
+if __name__ == "smiles_fp":
     namespace = globals()
-    helpers = [
+    helper_names = [
         "FpOutput",
         "get_mols",
         "get_morgan_fps",
@@ -1579,19 +1660,21 @@ def _register_submodules() -> None:
         "save_fingerprints",
         "to_matrix",
     ]
-    _alias("helpers", {name: namespace[name] for name in helpers})
-    _alias(
-        "search",
-        {name: namespace[name] for name in ("similarity_search", "windowed_bulk_tanimoto")},
-    )
-    compiled = [name for name in __all__ if name not in {*helpers, "similarity_search"}]
-    compiled += ["_strip_salts"]
-    members = {name: namespace[name] for name in compiled if name in namespace}
-    members["_save_fingerprints"] = save_fingerprints
-    members["_load_fingerprints"] = load_fingerprints
-    members["_fingerprints_to_blocks"] = lambda fps: _bit_vects_to_blocks(fps)[0]
-    _alias("_smiles_fp", members)
-
-
-if __name__ == "smiles_fp":
-    _register_submodules()
+    compiled_names = [name for name in __all__ if name not in {*helper_names, "similarity_search"}]
+    compiled_names.append("_strip_salts")
+    compiled = {name: namespace[name] for name in compiled_names if name in namespace}
+    compiled["_save_fingerprints"] = save_fingerprints
+    compiled["_load_fingerprints"] = load_fingerprints
+    compiled["_fingerprints_to_blocks"] = lambda fps: bit_vects_to_blocks(fps)[0]
+    submodules = {
+        "helpers": {name: namespace[name] for name in helper_names},
+        "search": {
+            name: namespace[name] for name in ("similarity_search", "windowed_bulk_tanimoto")
+        },
+        "_smiles_fp": compiled,
+    }
+    for submodule_name, members in submodules.items():
+        module = types.ModuleType(f"smiles_fp.{submodule_name}")
+        module.__dict__.update(members)
+        sys.modules[module.__name__] = module
+        setattr(sys.modules[__name__], submodule_name, module)
