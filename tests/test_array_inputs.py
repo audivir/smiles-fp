@@ -103,8 +103,12 @@ def test_bulk_array_sizes_match_numpy(kind: FpOutput, n_bits: int) -> None:
     expected = np.where(union == 0, 0.0, inter / np.maximum(union, 1))
 
     if kind == "packed":
-        left, right = conftest.bits_to_packed(left), conftest.bits_to_packed(right)
-    np.testing.assert_allclose(smiles_fp.bulk_tanimoto_parallel(left, right, N_THREADS), expected)
+        result = smiles_fp.bulk_tanimoto_parallel(
+            conftest.bits_to_packed(left), conftest.bits_to_packed(right), N_THREADS
+        )
+    else:
+        result = smiles_fp.bulk_tanimoto_parallel(left, right, N_THREADS)
+    np.testing.assert_allclose(result, expected)
 
 
 @pytest.mark.parametrize("layout", LAYOUTS)
