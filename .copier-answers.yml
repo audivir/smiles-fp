@@ -1,9 +1,10 @@
 # Changes here will be overwritten by Copier
-_commit: 5d84821
+_commit: 5970fc1
 _src_path: gh:audivir/copier-template
 author_email: pypi@audivir.de
 author_name: Tim Hörmann
 description: Rust-accelerated Tanimoto similarity search over RDKit Morgan fingerprints.
+forge: github
 github_org: audivir
 project_name: smiles-fp
 project_slug: smiles_fp
